@@ -205,4 +205,4 @@ proxy stops accepting connections.
 ## License
 
 Licensed under the [MIT License](LICENSE).
-This project is [REUSE](https://reuse.software/) compliant
+This project is [REUSE](https://reuse.software/) compliant.
