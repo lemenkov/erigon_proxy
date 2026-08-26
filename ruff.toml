@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2025 Peter Lemenkov <lemenkov@gmail.com>
+# SPDX-License-Identifier: MIT
+
+target-version = "py313"
+
+[lint]
+ignore = ["BLE001",]

@@ -21,16 +21,16 @@ Health strategy:
     path so the internal sweep can run as fast as we like.
 """
 
-import aiohttp
 import asyncio
 import json
 import logging
 import os
 import signal
 import time
-from aiohttp import web, ClientTimeout
 from dataclasses import dataclass, field
-from typing import List, Optional
+
+import aiohttp
+from aiohttp import ClientTimeout, web
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -56,16 +56,16 @@ class ServerHealth:
     last_check: float = 0
     response_time: float = float("inf")
     consecutive_failures: int = 0
-    last_error: Optional[str] = None
-    client_version: Optional[str] = None
-    block: Optional[int] = None  # last observed block height (None if unreachable)
-    lag_since: Optional[float] = None  # when the node first fell behind fleet tip
-    healthy_since: Optional[float] = None  # when the node started sitting at tip
+    last_error: str | None = None
+    client_version: str | None = None
+    block: int | None = None  # last observed block height (None if unreachable)
+    lag_since: float | None = None  # when the node first fell behind fleet tip
+    healthy_since: float | None = None  # when the node started sitting at tip
 
 
 @dataclass
 class ProxyConfig:
-    servers: List[str] = field(default_factory=list)
+    servers: list[str] = field(default_factory=list)
     reference_addr: str = "localhost"
     server_key: str = "<get one please>"
     # Fast internal sweep against our own nodes (free, poll as fast as we like).
@@ -102,12 +102,8 @@ class ProxyConfig:
         40  # seconds to keep serving after SIGTERM while the LB drains us
     )
     # WebSocket proxying
-    ws_heartbeat: float = (
-        30.0  # ping every N s: resets the NLB 350s idle timer AND detects dead peers. Must be < 350.
-    )
-    ws_health_poll: float = (
-        5.0  # re-check the pinned backend's health every N s; drop the client if it leaves rotation
-    )
+    ws_heartbeat: float = 30.0  # ping every N s: resets the NLB 350s idle timer AND detects dead peers. Must be < 350.
+    ws_health_poll: float = 5.0  # re-check the pinned backend's health every N s; drop the client if it leaves rotation
 
     def __post_init__(self):
         if self.ws_heartbeat <= 0:
@@ -135,10 +131,10 @@ class HealthMonitor:
     def __init__(self, config: ProxyConfig):
         self.config = config
         self.servers = [ServerHealth(url=url) for url in config.servers]
-        self.session: Optional[aiohttp.ClientSession] = None
+        self.session: aiohttp.ClientSession | None = None
         self.current_server_index = 0
-        self.current_block: Optional[int] = None  # latest fleet-max (chain tip)
-        self.external_tip: Optional[int] = None  # latest reference-provider block
+        self.current_block: int | None = None  # latest fleet-max (chain tip)
+        self.external_tip: int | None = None  # latest reference-provider block
         self.fleet_lagging: bool = False  # whole fleet is behind the external tip
         self._last_healthy_count: int = -1
 
@@ -181,7 +177,7 @@ class HealthMonitor:
             if tip is not None:
                 self.external_tip = tip
 
-    async def get_reference_block(self) -> Optional[int]:
+    async def get_reference_block(self) -> int | None:
         """Fetch current block number from the external reference provider."""
         payload = {"jsonrpc": "2.0", "method": "eth_blockNumber", "params": [], "id": 1}
         main_url = f"https://{self.config.reference_addr}/ogrpc?network=ethereum&dkey={self.config.server_key}"
@@ -216,7 +212,7 @@ class HealthMonitor:
         except Exception as e:
             logger.warning(f"Failed to get client version from {server.url}: {e}")
 
-    async def poll_block(self, server: ServerHealth) -> Optional[int]:
+    async def poll_block(self, server: ServerHealth) -> int | None:
         """Query a single node's block height. Returns the block or None on failure.
 
         This only fetches data; health decisions are made by the sweep once the
@@ -390,7 +386,7 @@ class HealthMonitor:
         ref = self.current_block if self.current_block is not None else blk
         self._apply_health(server, max(ref, blk), now)
 
-    def log_server_status(self, fleet_max: Optional[int] = None):
+    def log_server_status(self, fleet_max: int | None = None):
         """Log fleet status. INFO on healthy-count change, DEBUG otherwise."""
         healthy_count = sum(1 for s in self.servers if s.is_healthy)
         changed = healthy_count != self._last_healthy_count
@@ -420,10 +416,10 @@ class HTTPProxy:
     def __init__(self, config: ProxyConfig):
         self.config = config
         self.health_monitor = HealthMonitor(config)
-        self.client_session: Optional[aiohttp.ClientSession] = None
+        self.client_session: aiohttp.ClientSession | None = None
         self.eth_getLogs_semaphore = asyncio.Semaphore(config.eth_getLogs_limit)
         self.draining = False
-        self._shutdown_event: Optional[asyncio.Event] = None
+        self._shutdown_event: asyncio.Event | None = None
 
     async def start_server(self):
         """Start both the proxy server and management server"""
@@ -679,7 +675,7 @@ class HTTPProxy:
         target_url: str,
         headers: dict,
         data: bytes,
-    ) -> Optional[web.Response]:
+    ) -> web.Response | None:
         """Forward a request to a target server. Returns response or None on failure."""
         # Don't forward the client's Host header — backends (Erigon) enforce an
         # http.vhosts allowlist and reject unknown hosts (e.g. the NLB DNS name).
@@ -910,12 +906,12 @@ class HTTPProxy:
     async def _try_servers(
         self,
         request: web.Request,
-        healthy_servers: List[ServerHealth],
+        healthy_servers: list[ServerHealth],
         path: str,
         headers: dict,
         data: bytes,
-        rpc_method: Optional[str] = None,
-        rpc_params: Optional[List] = None,
+        rpc_method: str | None = None,
+        rpc_params: list | None = None,
     ) -> web.Response:
         """Try forwarding to each healthy server until one succeeds."""
         last_error = None
@@ -980,9 +976,11 @@ class HTTPProxy:
 async def main():
     # Configuration
     config = ProxyConfig(
-        servers=list(
-            map(lambda x: f"http://{x}:8545", os.environ["INSTANCES"].split(","))
-        ),
+        servers=[
+            f"http://{host}:8545"
+            for host in (h.strip() for h in os.environ["INSTANCES"].split(","))
+            if host
+        ],
         reference_addr=os.environ["REFERENCE_ADDR"],
         server_key=os.environ["SERVER_KEY"],
         health_check_interval=float(os.environ.get("HEALTH_CHECK_INTERVAL", "1")),
