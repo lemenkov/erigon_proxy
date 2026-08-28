@@ -137,6 +137,9 @@ class HealthMonitor:
         self.external_tip: int | None = None  # latest reference-provider block
         self.fleet_lagging: bool = False  # whole fleet is behind the external tip
         self._last_healthy_count: int = -1
+        self.frozen: bool = (
+            False  # when draining: hold the last-known health snapshot, stop evicting
+        )
 
     async def start(self):
         """Initialize the health monitor"""
@@ -236,6 +239,14 @@ class HealthMonitor:
 
     async def check_all_servers(self):
         """One fast sweep: poll all nodes, compute the tip, apply lag policy."""
+        if self.frozen:
+            # Draining: keep the health pool exactly as it was and stop probing.
+            # During the drain window the proxy must keep serving the backends it
+            # last knew were good; without this, a transient blip (or, on a reboot,
+            # networking being torn down) would evict everything to 0/N mid-drain
+            # and 503 the very requests the drain window exists to serve.
+            return
+
         now = time.time()
 
         results = await asyncio.gather(
@@ -497,6 +508,7 @@ class HTTPProxy:
         if self.draining:
             return
         self.draining = True
+        self.health_monitor.frozen = True  # freeze the health pool for the drain window
         logger.info(
             f"Shutdown signal received: /_health now reports 503. "
             f"Serving for {self.config.drain_delay}s while the load balancer stops routing..."
@@ -1016,6 +1028,7 @@ async def main():
     def _on_sigint():
         # interactive Ctrl+C: skip the drain wait, exit promptly
         proxy.draining = True
+        proxy.health_monitor.frozen = True
         proxy._shutdown_event.set()
 
     loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
