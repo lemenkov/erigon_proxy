@@ -188,6 +188,14 @@ probe to `503` and keeps serving for `SHUTDOWN_DRAIN_SECONDS` so the load
 balancer stops routing new traffic before the process exits. `SIGINT` (Ctrl-C)
 skips the drain and exits promptly.
 
+While draining, the **health monitor is frozen**: it holds its last-known-good
+view of the backends and stops probing. This is deliberate — a shutting-down
+process should keep serving the nodes it last knew were healthy and then leave,
+not keep re-evaluating a fleet whose network path may be tearing down around it.
+Without this, a transient blip during the drain window (or, on a host reboot,
+networking being torn down) would evict every backend at once and make the proxy
+return `503` for the very requests the drain window exists to serve.
+
 `SHUTDOWN_DRAIN_SECONDS` should be set **longer than the front load balancer's
 deregistration delay**, so the balancer has fully stopped routing before the
 proxy stops accepting connections.
