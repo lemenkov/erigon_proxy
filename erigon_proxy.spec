@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 Name:           erigon_proxy
-Version:        1.4.0
+Version:        1.5.0
 Release:        %autorelease
 Summary:        A simple proxy for Erigon
 License:        MIT

@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,11 @@ logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 # something other than an AWS NLB (ALB, GCP LB, HAProxy, direct), revisit this
 # one line.
 AWS_NLB_IDLE_TIMEOUT_SECONDS = 350.0
+
+# A JSON-RPC block "quantity": 0x-prefixed hex. Used to parse an eth_getLogs
+# toBlock when deciding whether a request is safe to offload to the analytical
+# (finality-lagged Parquet) backend.
+_BLOCK_HEX = re.compile(r"^0x[0-9a-fA-F]+$")
 
 
 @dataclass
@@ -104,6 +110,10 @@ class ProxyConfig:
     # WebSocket proxying
     ws_heartbeat: float = 30.0  # ping every N s: resets the NLB 350s idle timer AND detects dead peers. Must be < 350.
     ws_health_poll: float = 5.0  # re-check the pinned backend's health every N s; drop the client if it leaves rotation
+    # Analytical offload: forward fully-historical eth_getLogs to a Parquet/DuckDB
+    # backend instead of the node fleet. Empty backend = feature OFF (default).
+    analytical_backend: str = ""  # e.g. "http://127.0.0.1:8600"; "" disables offload
+    analytical_finality_lag: int = 64  # only offload when toBlock <= fleet_tip - this (the backend is finality-lagged)
 
     def __post_init__(self):
         if self.ws_heartbeat <= 0:
@@ -553,6 +563,12 @@ class HTTPProxy:
                 "external_tip": self.health_monitor.external_tip,
                 "fleet_lagging": self.health_monitor.fleet_lagging,
                 "eth_getLogs_limit": self.config.eth_getLogs_limit,
+                "analytical_backend": self.config.analytical_backend or None,
+                "analytical_finality_lag": (
+                    self.config.analytical_finality_lag
+                    if self.config.analytical_backend
+                    else None
+                ),
             }
         )
 
@@ -754,6 +770,100 @@ class HTTPProxy:
 
             return None
 
+    def _resolve_historical_to_block(self, rpc_params) -> int | None:
+        """For an eth_getLogs filter, return a concrete numeric toBlock IFF the
+        request is a candidate for historical offload; else None (-> use nodes).
+
+        None is returned for anything we must not or cannot offload: no filter, a
+        blockHash (EIP-234) filter, a missing / `latest` / `pending` / `safe` /
+        `finalized` toBlock (the tip region the finality-lagged backend lacks), or
+        an unparseable bound.
+        """
+        filt = rpc_params[0] if rpc_params else None
+        if not isinstance(filt, dict):
+            return None
+        if filt.get("blockHash"):  # EIP-234 single-block-by-hash: not offloadable
+            return None
+        tb = filt.get("toBlock")
+        if tb is None:
+            return None  # spec default is "latest" -> tip -> keep on the nodes
+        if isinstance(tb, int):
+            return tb
+        t = str(tb).lower()
+        if t == "earliest":
+            return 0
+        if t in ("latest", "pending", "safe", "finalized"):
+            return None  # tip region: finality-lagged backend can't serve it
+        if _BLOCK_HEX.match(t):
+            return int(t, 16)
+        return None
+
+    def _should_offload_getlogs(self, rpc_params) -> bool:
+        """True if this eth_getLogs is safe to serve from the analytical backend:
+        backend configured, fleet tip known, and the whole range ends at or below
+        the finality horizon (tip - lag) so the backend definitely holds the blocks.
+        """
+        if not self.config.analytical_backend:
+            return False
+        tip = self.health_monitor.current_block
+        if tip is None:
+            return False  # no tip yet (startup): can't classify safely -> nodes
+        to_b = self._resolve_historical_to_block(rpc_params)
+        if to_b is None:
+            return False
+        return to_b <= tip - self.config.analytical_finality_lag
+
+    async def _forward_to_analytical(
+        self, data: bytes, headers: dict, rpc_params
+    ) -> web.Response | None:
+        """POST the raw eth_getLogs body to the analytical backend and relay the
+        response. Returns a web.Response on success, or None to tell the caller to
+        fall back to the node fleet (backend down, HTTP error, or a JSON-RPC error
+        body — e.g. the backend is lagging and lacks part of the range).
+        """
+        url = self.config.analytical_backend
+        fwd_headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+        try:
+            async with self.client_session.post(
+                url, data=data, headers=fwd_headers
+            ) as response:
+                if response.status != 200:
+                    logger.warning(
+                        f"analytical backend {url} returned HTTP {response.status}; "
+                        f"falling back to node fleet"
+                    )
+                    return None
+                body = await response.read()
+                # A JSON-RPC error body is always small; a real result can be huge.
+                # Only peek at small bodies so we never parse a megabyte of logs.
+                if len(body) < 4096 and b'"error"' in body:
+                    logger.warning(
+                        f"analytical backend {url} returned a JSON-RPC error; "
+                        f"falling back to node fleet"
+                    )
+                    return None
+                if logger.isEnabledFor(logging.DEBUG):
+                    filt = (
+                        rpc_params[0]
+                        if rpc_params and isinstance(rpc_params[0], dict)
+                        else {}
+                    )
+                    logger.debug(
+                        f"eth_getLogs OFFLOADED to {url}: {len(body)} bytes, "
+                        f"from={filt.get('fromBlock', '?')} to={filt.get('toBlock', '?')}"
+                    )
+                return web.Response(
+                    status=200,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(body)),
+                    },
+                    body=body,
+                )
+        except Exception as e:
+            logger.warning(f"analytical backend {url} error: {e}; falling back")
+            return None
+
     async def proxy_handler(self, request: web.Request) -> web.Response:
         """Handle incoming requests and proxy them to a healthy backend"""
 
@@ -799,8 +909,20 @@ class HTTPProxy:
             k: v for k, v in request.headers.items() if k.lower() not in hop_by_hop
         }
 
-        # Rate limit eth_getLogs to prevent disk I/O saturation
+        # eth_getLogs handling:
+        #  - If an analytical backend is configured AND the request is fully
+        #    historical (toBlock <= fleet_tip - finality_lag), offload it to the
+        #    Parquet/DuckDB backend so the heavy scan never touches a node. On any
+        #    backend failure, fall through to the node path (fail-open).
+        #  - Otherwise rate-limit against the fleet to cap disk I/O amplification.
         if rpc_method == "eth_getLogs":
+            if self._should_offload_getlogs(rpc_params):
+                offloaded = await self._forward_to_analytical(data, headers, rpc_params)
+                if offloaded is not None:
+                    return offloaded
+                logger.warning(
+                    "analytical offload failed; serving eth_getLogs from node fleet"
+                )
             async with self.eth_getLogs_semaphore:
                 return await self._try_servers(
                     request,
@@ -1012,6 +1134,8 @@ async def main():
         drain_delay=int(os.environ.get("SHUTDOWN_DRAIN_SECONDS", "40")),
         ws_heartbeat=float(os.environ.get("WS_HEARTBEAT_SECONDS", "30")),
         ws_health_poll=float(os.environ.get("WS_HEALTH_POLL_SECONDS", "5")),
+        analytical_backend=os.environ.get("ANALYTICAL_BACKEND", "").strip(),
+        analytical_finality_lag=int(os.environ.get("ANALYTICAL_FINALITY_LAG", "64")),
     )
 
     # Start the proxy
