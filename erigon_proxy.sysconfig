@@ -64,6 +64,23 @@ REFERENCE_CHECK_INTERVAL=45
 # log queries hitting the backends' MergeLoop.
 ETH_GETLOGS_LIMIT=75
 
+# ─── ANALYTICAL OFFLOAD (optional; OFF by default) ──────────────────────────
+# Forward fully-historical eth_getLogs to a Parquet/DuckDB analytical backend
+# (see the erigon-parquet-testbed: bin/analytical_rpc.py) instead of the node
+# fleet, so heavy historical log scans never touch a node. Everything else —
+# and any getLogs reaching into the recent tip — still goes to the fleet.
+#
+# Empty (the default) DISABLES the feature entirely: the proxy behaves exactly
+# as before. Set it to the backend's URL to turn offload on.
+# ANALYTICAL_BACKEND=http://127.0.0.1:8600
+
+# Only offload when the request's toBlock is at or below (fleet_tip - this many
+# blocks). The analytical backend is finality-lagged by construction (it only
+# holds finalized blocks), so a getLogs that reaches into the last ~N blocks, or
+# uses latest/pending/safe/finalized, MUST stay on the nodes — the backend does
+# not have those blocks yet. Keep this >= the testbed's FINALITY_LAG_BLOCKS (64).
+# ANALYTICAL_FINALITY_LAG=64
+
 # On SIGTERM: keep serving this long (probe flips to 503) so the front LB stops
 # routing before we exit. Keep this LONGER than the LB's deregistration delay.
 SHUTDOWN_DRAIN_SECONDS=40
